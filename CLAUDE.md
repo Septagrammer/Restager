@@ -51,7 +51,7 @@ bash install.sh   # canonical install (xattr cleanup, sign, verify, ad-hoc-only 
 - `build.sh` compiles `Assets.xcassets` via `actool --minimum-deployment-target 26.0`; lower targets make System Settings render a white frame around the icon.
 - Old `layouts/` and `display-setups/` JSON is retained untouched as recovery data; runtime does not read or write it. MSI identities still use `SideDisplayIdentity.v1`.
 - NSMenuItem actions use the closure-glue pattern: `representedObject` holds a `() -> Void`, dispatched via shared `ActionTarget`. Launch-at-Login state re-syncs on every menu open via `MenuDelegateProxy`.
-- Part of a personal menubar app family (see Dictator, Claude Telegram Bridge). Shared menubar UX conventions; keep `LaunchAtLogin.swift` / `Permissions.swift` patterns in sync with siblings.
+- Part of a personal menubar app family (see Dictator). Shared menubar UX conventions; keep `LaunchAtLogin.swift` / `Permissions.swift` patterns in sync with siblings.
 - Owner style: concise, no em-dash (hyphen only), no emoji.
 
 ## Delivery commands
