@@ -52,7 +52,7 @@ Delivery recheck, 2026-09-23: 150/150 tests and a fresh universal build passed. 
 
 ## Code layout
 
-`~/PersonalProjects/Repos/Restager/`
+`~/PersonalProjects/Restager/`
 
 | File | Purpose |
 |---|---|
@@ -101,7 +101,7 @@ Verification, 2026-10-29: 144/144 tests passed, including 13 automatic-layout po
 ## Build
 
 ```sh
-cd "$HOME/PersonalProjects/Repos/Restager"
+cd "$HOME/PersonalProjects/Restager"
 swift test
 bash build.sh
 ```
