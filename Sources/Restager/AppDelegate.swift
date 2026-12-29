@@ -15,7 +15,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var displayWatcher: DisplayWatcher?
     private let keepAwake = KeepAwake()
     private let keyboardClean = KeyboardClean()
-    private let externalDisplays = ExternalDisplays()
+    private let externalDisplays = ExternalDisplays(record: DefaultsDisabledDisplayRecord())
     private let automaticLayout = AutomaticWindowLayout()
     private let workMode = WorkModeController()
     private var permissionPoll: Timer?

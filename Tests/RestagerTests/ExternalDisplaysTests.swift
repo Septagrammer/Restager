@@ -297,6 +297,85 @@ final class ExternalDisplaysTests: XCTestCase {
         XCTAssertTrue(control.blocksAutomaticRestore)
     }
 
+    func testRealDisableDropsUUIDYetIsConfirmedCountedAndReEnabled() {
+        let raw = ConnectionTransportStub()
+        raw.dropsUUIDWhenDisabled = true
+        var now = 0.0
+        var messages: [String] = []
+        let control = ExternalDisplays(driver: DisplayConnectionDriver(transport: raw), clock: { now }, automaticallyPoll: false)
+        control.onResult = { messages.append($0) }
+        control.setEnabled(false)
+        XCTAssertTrue(raw.displays.allSatisfy(\.builtIn), "Both externals are now UUID-less slots")
+        control.poll()
+        now = 1.1
+        control.poll()
+        XCTAssertEqual(messages.last, "Only the MacBook screen is enabled.")
+        XCTAssertNil(control.lastError)
+        XCTAssertEqual(control.disabledCount(in: try! control.snapshot()), 2)
+        control.setEnabled(true)
+        XCTAssertEqual(raw.writes.map(\.0), [2, 3, 2, 3])
+        XCTAssertEqual(raw.writes.map(\.1), [false, false, true, true])
+        control.poll()
+        now = 2.2
+        control.poll()
+        XCTAssertEqual(messages.last, "External displays enabled.")
+        XCTAssertNil(control.lastError)
+        XCTAssertFalse(control.blocksAutomaticRestore)
+        XCTAssertEqual(raw.displays.map(\.uuid), ["display-1", "display-2", "display-3"])
+    }
+
+    func testRecordOfOurDisableSurvivesRestartAndEnablesUUIDlessSlots() {
+        let raw = ConnectionTransportStub()
+        raw.dropsUUIDWhenDisabled = true
+        let store = RecordStub()
+        var now = 0.0
+        let first = ExternalDisplays(driver: DisplayConnectionDriver(transport: raw), clock: { now },
+                                     automaticallyPoll: false, record: store)
+        first.setEnabled(false)
+        first.poll()
+        now = 1.1
+        first.poll()
+        XCTAssertEqual(store.stored.map(\.id), [2, 3])
+        let restarted = ExternalDisplays(driver: DisplayConnectionDriver(transport: raw), clock: { now },
+                                         automaticallyPoll: false, record: store)
+        XCTAssertTrue(restarted.blocksAutomaticRestore)
+        restarted.setEnabled(true)
+        XCTAssertEqual(raw.writes.map(\.0), [2, 3, 2, 3])
+        restarted.poll()
+        now = 2.2
+        restarted.poll()
+        XCTAssertNil(restarted.lastError)
+        XCTAssertTrue(store.stored.isEmpty)
+    }
+
+    func testRetainedSlotsWithoutOurRecordOrWithChangedMetadataAreNeverWritten() {
+        let raw = ConnectionTransportStub()
+        // Historical MP223 slot like the one WindowServer keeps after unplugging.
+        raw.rawProperties[4] = DisplayConnectionProperties(uuid: nil, builtIn: false, online: false, active: false,
+                                                           mirror: 0, vendor: 13929, model: 12473, serial: 1)
+        let control = ExternalDisplays(driver: DisplayConnectionDriver(transport: raw), automaticallyPoll: false)
+        control.setEnabled(true)
+        XCTAssertTrue(raw.writes.isEmpty)
+
+        let store = RecordStub()
+        store.stored = [display(4)] // Same ID, but its slot metadata now differs.
+        let mismatched = ExternalDisplays(driver: DisplayConnectionDriver(transport: raw), automaticallyPoll: false, record: store)
+        mismatched.setEnabled(true)
+        XCTAssertTrue(raw.writes.isEmpty)
+        XCTAssertNotNil(mismatched.lastError)
+    }
+
+    func testRetainedSlotCannotReceiveADisableWrite() throws {
+        let raw = ConnectionTransportStub()
+        raw.rawProperties[4] = DisplayConnectionProperties(uuid: nil, builtIn: false, online: false, active: false,
+                                                           mirror: 0, vendor: 13929, model: 1004, serial: 4)
+        let driver = DisplayConnectionDriver(transport: raw)
+        let snapshot = try driver.snapshot()
+        XCTAssertEqual(snapshot.retained.map(\.id), [4])
+        XCTAssertThrowsError(try driver.apply(enabled: false, targets: [display(4)], expected: snapshot))
+        XCTAssertEqual(raw.begins, 0)
+    }
+
     func testCommitErrorNeverCancelsConsumedTransactionAndRecoveryIsVerified() {
         let raw = ConnectionTransportStub()
         raw.commitResult = .failure
@@ -317,7 +396,14 @@ final class ExternalDisplaysTests: XCTestCase {
 private func display(_ id: UInt32, uuid: String? = nil, builtIn: Bool = false,
                      online: Bool = true, active: Bool? = nil, mirror: UInt32 = 0) -> ConnectedDisplay {
     ConnectedDisplay(id: id, uuid: uuid ?? "display-\(id)", builtIn: builtIn,
-                     online: online, active: active ?? online, mirror: mirror)
+                     online: online, active: active ?? online, mirror: mirror,
+                     fingerprint: DisplayFingerprint(id: id, vendor: 13929, model: 1000 + id, serial: id))
+}
+
+private final class RecordStub: DisabledDisplayRecordStoring {
+    var stored: [ConnectedDisplay] = []
+    func load() -> [ConnectedDisplay] { stored }
+    func save(_ displays: [ConnectedDisplay]) { stored = displays }
 }
 
 private final class ConnectionWindowRestorer: DisplayWindowRestoring {
@@ -353,6 +439,10 @@ private final class ConnectionTransportStub: DisplayConnectionTransport {
     var commits = 0
     var cancels = 0
     var commitResult: CGError = .success
+    /// Real macOS behavior: a software-disabled external loses its UUID and
+    /// remains only as an offline slot with the same ID and metadata.
+    var dropsUUIDWhenDisabled = false
+    private var droppedUUIDs: [UInt32: ConnectedDisplay] = [:]
 
     func allDisplayIDs() throws -> [CGDirectDisplayID] {
         if readFailure { throw DisplayConnectionError(message: "Inventory unavailable") }
@@ -364,6 +454,10 @@ private final class ConnectionTransportStub: DisplayConnectionTransport {
             return try NativeDisplayConnectionTransport(properties: ConnectionPropertiesFixture(value: value)).display(id)
         }
         return displays.first { $0.id == id }
+    }
+    func retainedSlot(_ id: CGDirectDisplayID) -> DisplayFingerprint? {
+        guard let value = rawProperties[id] else { return nil }
+        return NativeDisplayConnectionTransport(properties: ConnectionPropertiesFixture(value: value)).retainedSlot(id)
     }
     func lidClosed() -> Bool? { closed }
     func begin() throws -> CGDisplayConfigRef {
@@ -382,10 +476,24 @@ private final class ConnectionTransportStub: DisplayConnectionTransport {
         commits += 1
         guard commitResult == .success else { pending = []; return commitResult }
         for (id, enabled) in pending where applyOnlyIDs == nil || applyOnlyIDs!.contains(id) {
-            let i = displays.firstIndex { $0.id == id }!
+            if enabled, let old = droppedUUIDs.removeValue(forKey: id) {
+                rawProperties[id] = nil
+                displays.append(ConnectedDisplay(id: id, uuid: old.uuid, builtIn: false, online: true,
+                                                 active: old.mirror == 0, mirror: old.mirror, fingerprint: old.fingerprint))
+                continue
+            }
+            guard let i = displays.firstIndex(where: { $0.id == id }) else { continue }
             let old = displays[i]
+            if !enabled && dropsUUIDWhenDisabled, let f = old.fingerprint {
+                displays.remove(at: i)
+                droppedUUIDs[id] = old
+                rawProperties[id] = DisplayConnectionProperties(uuid: nil, builtIn: false, online: false, active: false,
+                                                                mirror: 0, vendor: f.vendor, model: f.model, serial: f.serial)
+                continue
+            }
             displays[i] = ConnectedDisplay(id: id, uuid: old.uuid, builtIn: old.builtIn,
-                                          online: enabled, active: enabled && old.mirror == 0, mirror: old.mirror)
+                                          online: enabled, active: enabled && old.mirror == 0, mirror: old.mirror,
+                                          fingerprint: old.fingerprint)
         }
         pending = []
         return .success

@@ -166,13 +166,14 @@ final class MenuBar {
         do {
             let snapshot = try control.snapshot()
             let online = snapshot.external.filter(\.availableForDesktop).count
-            label("\(online) enabled, \(snapshot.external.count - online) disabled")
+            let disabled = control.disabledCount(in: snapshot)
+            label("\(online) enabled, \(disabled) disabled")
             if let error = control.lastError { label(error) }
             if !snapshot.usableBuiltIn { label("Disabling requires an open, active MacBook screen") }
             externalSubmenu.addItem(.separator())
             for (title, enabled, allowed) in [
                 ("Use MacBook screen only", false, snapshot.usableBuiltIn && snapshot.external.contains { !$0.disconnected }),
-                ("Enable all external displays", true, snapshot.external.count > online || control.blocksAutomaticRestore)
+                ("Enable all external displays", true, disabled > 0 || control.blocksAutomaticRestore)
             ] {
                 let item = NSMenuItem(title: title, action: #selector(ActionTarget.handle(_:)), keyEquivalent: "")
                 item.target = ActionTarget.shared
