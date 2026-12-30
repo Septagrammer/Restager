@@ -6,22 +6,33 @@ enum Permissions {
         return AXIsProcessTrusted()
     }
 
-    /// Show the macOS Accessibility consent prompt.
+    static let settingsURL = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!
+    private static var prompted = false
+
+    /// Show the macOS Accessibility consent prompt once per process; every
+    /// later request opens System Settings > Accessibility directly.
     ///
-    /// Intentionally does NOT also open System Settings - the prompt itself
-    /// has an "Open System Settings" button that does this if the user
-    /// chooses. Opening Settings in parallel produced two windows on screen
-    /// for the same action, which felt redundant.
-    ///
-    /// Note that `AXIsProcessTrustedWithOptions` only shows the prompt the
-    /// first time it's called per process lifetime. Subsequent calls in the
-    /// same process return the current trust status silently. That's fine
-    /// for us - we call it once on launch (auto) and once on first menubar
-    /// click after launch; macOS dedupes if needed.
+    /// `AXIsProcessTrustedWithOptions` shows the prompt only the first time it
+    /// is called per process lifetime and is silent afterwards. Launch already
+    /// spends that one prompt, so a menu click that only re-prompted did
+    /// nothing visible. Settings is never opened alongside the prompt, to avoid
+    /// two windows for one action.
     static func request() {
-        let opts: NSDictionary = [
-            kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true,
-        ]
-        _ = AXIsProcessTrustedWithOptions(opts)
+        request(prompt: {
+            let opts: NSDictionary = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true]
+            _ = AXIsProcessTrustedWithOptions(opts)
+        }, openSettings: { _ = NSWorkspace.shared.open(settingsURL) })
     }
+
+    /// Testable route; `prompted` is process-wide like the macOS prompt itself.
+    static func request(prompt: () -> Void, openSettings: () -> Void) {
+        if prompted {
+            openSettings()
+        } else {
+            prompted = true
+            prompt()
+        }
+    }
+
+    static func resetForTesting() { prompted = false }
 }
