@@ -10,6 +10,12 @@ test -d "$APPLICATIONS"
 APPLICATIONS="$(cd "$APPLICATIONS" && pwd -P)"
 test "$APPLICATIONS" != /
 APP="$APPLICATIONS/Restager.app"
+# Backups live outside the Applications tree. Bundles with Restager's bundle ID
+# left there stay registered with LaunchServices, and macOS 27 then attached the
+# Accessibility/System Protection grant to "Previous-Restager" instead of the app.
+BACKUPS="${RESTAGER_BACKUPS_DIR:-$HOME/Library/Application Support/Restager/Backups}"
+BACKUPS_KEPT=3
+LSREGISTER="$RESTAGER_LSREGISTER"
 # Exact executable identity, not app name or any matching command-line argument.
 app_pids() {
   ps -axo pid=,comm= | awk -v executable="$APP/Contents/MacOS/Restager" '
@@ -45,6 +51,36 @@ wait_for_app() {
     sleep 0.1 || return $?
   done
   return 1
+}
+# Move retained recovery copies out of the Applications tree and unregister every
+# duplicate. Runs only after the installed app is verified and running, so it is
+# best effort: a failure here warns and never rolls back the working install.
+finalize_install() {
+  local transaction previous dest stale
+  mkdir -p "$BACKUPS" || return $?
+  for transaction in "$APPLICATIONS"/.restager-install.*; do
+    [ -d "$transaction" ] || continue
+    [ "$transaction" = "$LOCK" ] && continue
+    previous="$transaction/Previous-Restager.app"
+    if [ -d "$previous" ]; then
+      "$LSREGISTER" -u "$previous" >/dev/null 2>&1 || true
+      dest="$(mktemp -d "$BACKUPS/install.XXXXXX")" || return $?
+      /bin/mv "$previous" "$dest/Previous-Restager.app" || return $?
+      "$LSREGISTER" -u "$dest/Previous-Restager.app" >/dev/null 2>&1 || true
+      echo "Previous app retained: $dest/Previous-Restager.app"
+    fi
+    for stale in "$transaction"/*.app; do
+      [ -d "$stale" ] || continue
+      "$LSREGISTER" -u "$stale" >/dev/null 2>&1 || true
+      rm -rf "$stale" || return $?
+    done
+    rmdir "$transaction" || return $?
+  done
+  # Keep the newest recovery copies only; every build stays in Releases anyway.
+  ls -1dt "$BACKUPS"/install.* 2>/dev/null | tail -n +$((BACKUPS_KEPT + 1)) | while IFS= read -r stale; do
+    rm -rf "$stale"
+  done
+  "$LSREGISTER" -f "$APP" >/dev/null 2>&1 || true
 }
 LOCK="$APPLICATIONS/.restager-install.lock"
 if ! mkdir "$LOCK" 2>/dev/null; then
@@ -101,6 +137,24 @@ ditto dist/Restager.app "$CANDIDATE"
 restager_clean_bundle "$CANDIDATE"
 restager_sign_app "$CANDIDATE"
 restager_verify_app "$CANDIDATE"
+# An identical rebuild must not replace the bundle: a new bundle file makes
+# macOS ask for Accessibility/System Protection consent again.
+CANDIDATE_HASH="$(restager_cdhashes "$CANDIDATE")"
+INSTALLED_HASH=""
+if [ -d "$APP" ] && restager_verify_app "$APP" >/dev/null 2>&1; then
+  INSTALLED_HASH="$(restager_cdhashes "$APP" || true)"
+fi
+if [ -n "$INSTALLED_HASH" ] && [ "$INSTALLED_HASH" = "$CANDIDATE_HASH" ]; then
+  rm -rf "$TRANSACTION"
+  TRANSACTION=""
+  if [ -z "$(app_pids)" ]; then
+    open "$APP"
+    if ! wait_for_app running; then echo "ERROR: installed Restager did not launch" >&2; exit 1; fi
+  fi
+  if ! finalize_install; then echo "WARNING: could not tidy old recovery copies under $APPLICATIONS" >&2; fi
+  echo "Already installed, identical code; bundle not replaced: $APP"
+  exit 0
+fi
 if [ -e "$APP" ]; then
   test -d "$APP"
   test ! -L "$APP"
@@ -134,6 +188,6 @@ fi
 open "$APP"
 if ! wait_for_app running; then echo "ERROR: installed Restager did not launch" >&2; exit 1; fi
 echo "Installed and running: $APP"
-if [ -d "$TRANSACTION/Previous-Restager.app" ]; then
-  echo "Previous app retained: $TRANSACTION/Previous-Restager.app"
-fi
+# From here the install is complete; finalize failures must not trigger rollback.
+TRANSACTION=""
+if ! finalize_install; then echo "WARNING: could not move recovery copies out of $APPLICATIONS" >&2; fi

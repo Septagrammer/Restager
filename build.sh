@@ -81,6 +81,9 @@ ln -s /Applications "$STAGE/dmg-staging/Applications"
 hdiutil create -volname "Restager ${VERSION}" -srcfolder "$STAGE/dmg-staging" \
   -ov -format UDZO "$DMG" >/dev/null
 hdiutil verify "$DMG" >/dev/null
+# The DMG holds the staging copy; a second registered bundle serves no purpose.
+restager_unregister "$STAGE/dmg-staging/Restager.app"
+rm -rf "$STAGE/dmg-staging"
 
 # Publish only a pointer inside iCloud; the verified target stays local and is
 # retained. Renames preserve a previous ordinary directory OR symlink as-is,
@@ -100,6 +103,8 @@ mv "$PUBLISH/Candidate-dist" "$REPO/dist"
 ACTIVATED=1
 restager_verify_app "$REPO/dist/Restager.app"
 hdiutil verify "$REPO/dist/Restager-${VERSION}.dmg" >/dev/null
+# Unregister this and every retained release copy (older builds kept DMG staging too).
+restager_unregister "$RELEASES"/release.*/dist/Restager.app "$RELEASES"/release.*/dmg-staging/Restager.app
 echo "Built: $REPO/dist/Restager.app and Restager-${VERSION}.dmg"
 echo "Authoritative local release: $STAGE/dist"
 if [ -e "$PUBLISH/Previous-dist" ] || [ -L "$PUBLISH/Previous-dist" ]; then echo "Previous release retained: $PUBLISH/Previous-dist"; fi

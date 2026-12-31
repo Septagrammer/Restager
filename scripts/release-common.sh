@@ -22,6 +22,27 @@ restager_sign_app() {
   codesign --force --sign "$identity" --identifier com.pavloskliar.restager.app "$1"
 }
 
+# Only /Applications/Restager.app may stay registered with LaunchServices. Every
+# other bundle with this ID (release, DMG staging, backup) let macOS 27 attach the
+# Accessibility/System Protection grant to the wrong copy. Best effort.
+RESTAGER_LSREGISTER="${RESTAGER_LSREGISTER:-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister}"
+restager_unregister() {
+  local app
+  for app in "$@"; do
+    [ -d "$app" ] || continue
+    "$RESTAGER_LSREGISTER" -u "$app" >/dev/null 2>&1 || true
+  done
+}
+
+# Per-architecture code-directory hashes; identical output means identical code.
+restager_cdhashes() {
+  local arch line
+  for arch in arm64 x86_64; do
+    line="$(codesign -dvvv --arch "$arch" "$1" 2>&1 | grep '^CDHash=')" || return 1
+    printf '%s %s\n' "$arch" "$line"
+  done
+}
+
 restager_clean_bundle() {
   xattr -cr "$1" || return $?
   find "$1" -name .DS_Store -type f -delete || return $?

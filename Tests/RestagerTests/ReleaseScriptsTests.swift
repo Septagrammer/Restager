@@ -16,6 +16,14 @@ final class ReleaseScriptsTests: XCTestCase {
         let commands = try fixture.commands()
         XCTAssertTrue(commands.contains("swift build -c release --arch arm64 --show-bin-path"))
         XCTAssertTrue(commands.contains("swift build -c release --arch x86_64 --show-bin-path"))
+        // Release copies share the bundle ID; none may stay registered or keep a staging duplicate.
+        let lines = commands.split(separator: "\n")
+        XCTAssertTrue(lines.contains { $0.hasPrefix("lsregister -u ") && $0.hasSuffix("/dmg-staging/Restager.app") })
+        XCTAssertTrue(lines.contains { $0.hasPrefix("lsregister -u ") && $0.hasSuffix("/dist/Restager.app") })
+        let releases = fixture.root.appendingPathComponent("releases")
+        for release in try FileManager.default.contentsOfDirectory(atPath: releases.path) {
+            XCTAssertFalse(FileManager.default.fileExists(atPath: releases.appendingPathComponent("\(release)/dmg-staging").path))
+        }
     }
     func testBuildFailuresPreserveThePreviousRelease() throws {
         for failure in ["product_path", "actool", "keychain", "sign", "verify_stage", "dmg", "publish", "verify_dist"] {
@@ -75,12 +83,50 @@ final class ReleaseScriptsTests: XCTestCase {
         }
         XCTAssertFalse(commands.contains("lipo -verify_arch"), "Native lipo consumes all remaining arguments after -verify_arch as architectures")
         XCTAssertFalse(commands.contains("tccutil "), "Development certificate preserves the grant")
-        XCTAssertTrue(result.output.contains("Previous app retained:"))
+        XCTAssertTrue(result.output.contains("Previous app retained: \(fixture.root.appendingPathComponent("backups").path)"))
         XCTAssertTrue(result.output.contains("Previous release retained:"))
+        XCTAssertEqual(try fixture.restagerCopiesInApps(), [], "No duplicate bundle ID may stay under Applications")
+        XCTAssertEqual(try fixture.read("\(try XCTUnwrap(fixture.backupDirs().first))/Previous-Restager.app/Contents/MacOS/Restager"), "old binary")
+        XCTAssertTrue(commands.split(separator: "\n").contains {
+            $0.hasPrefix("lsregister -f ") && $0.hasSuffix("/apps/Restager.app")
+        }, "The installed app is re-registered as the only Restager under Applications")
         let lines = commands.split(separator: "\n")
         let verification = try XCTUnwrap(lines.firstIndex { $0.hasPrefix("codesign --verify") && $0.hasSuffix("Candidate-Restager.app") })
         let stop = try XCTUnwrap(lines.firstIndex { $0.hasPrefix("kill ") })
         XCTAssertLessThan(verification, stop)
+    }
+
+    func testIdenticalRebuildKeepsTheInstalledBundleAndRunningProcess() throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        try fixture.write("apps/Restager.app/Contents/MacOS/Restager", "new binary")
+        let result = try fixture.run("install.sh")
+        XCTAssertEqual(result.code, 0, result.output)
+        XCTAssertTrue(result.output.contains("Already installed, identical code"))
+        let commands = try fixture.commands()
+        XCTAssertFalse(commands.contains("kill "), "Identical code must not restart Restager")
+        XCTAssertFalse(commands.contains("open "))
+        XCTAssertFalse(commands.contains("tccutil "))
+        XCTAssertTrue(fixture.exists("state/running"))
+        XCTAssertEqual(try fixture.restagerCopiesInApps(), [])
+        XCTAssertFalse(fixture.exists("apps/.restager-install.lock"))
+    }
+
+    func testSuccessMovesLegacyRecoveryCopiesOutOfApplicationsAndPrunesBackups() throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        for name in ["AaPEiQ", "Voa0QM"] {
+            try fixture.write("apps/.restager-install.\(name)/Previous-Restager.app/Contents/MacOS/Restager", "legacy \(name)")
+            try fixture.write("apps/.restager-install.\(name)/Retired-Restager.app/Contents/MacOS/Restager", "legacy \(name)")
+        }
+        for index in 0..<4 { try fixture.write("backups/install.old\(index)/Previous-Restager.app/marker", "\(index)") }
+        let result = try fixture.run("install.sh")
+        XCTAssertEqual(result.code, 0, result.output)
+        XCTAssertEqual(try fixture.restagerCopiesInApps(), [])
+        XCTAssertEqual(try fixture.backupDirs().count, 3)
+        let commands = try fixture.commands()
+        XCTAssertTrue(commands.contains("lsregister -u ") && commands.contains("Retired-Restager.app"))
+        XCTAssertEqual(try fixture.read("apps/Restager.app/Contents/MacOS/Restager"), "new binary")
     }
 
     func testExistingInstallLockRefusesASecondWriterWithoutBuildingOrStopping() throws {
@@ -216,7 +262,7 @@ final class ReleaseScriptsTests: XCTestCase {
             try write("state/running", "old")
             try write("bin/mock", Self.mock)
             try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: root.appendingPathComponent("bin/mock").path)
-            for command in ["swift", "lipo", "xcrun", "security", "codesign", "hdiutil", "ditto", "mv", "xattr", "ps", "kill", "open", "sleep", "tccutil"] {
+            for command in ["swift", "lipo", "xcrun", "security", "codesign", "hdiutil", "ditto", "mv", "xattr", "ps", "kill", "open", "sleep", "tccutil", "lsregister"] {
                 try fm.createSymbolicLink(atPath: root.appendingPathComponent("bin/\(command)").path, withDestinationPath: "mock")
             }
         }
@@ -230,6 +276,8 @@ final class ReleaseScriptsTests: XCTestCase {
             environment["PATH"] = root.appendingPathComponent("bin").path + ":/usr/bin:/bin:/usr/sbin:/sbin"
             environment["RESTAGER_APPLICATIONS_DIR"] = root.appendingPathComponent("apps").path
             environment["RESTAGER_RELEASES_DIR"] = root.appendingPathComponent("releases").path
+            environment["RESTAGER_BACKUPS_DIR"] = root.appendingPathComponent("backups").path
+            environment["RESTAGER_LSREGISTER"] = root.appendingPathComponent("bin/lsregister").path
             environment["FIXTURE_STATE"] = root.appendingPathComponent("state").path
             environment["FAIL_AT"] = failure
             environment["ADHOC"] = adhoc ? "1" : "0"
@@ -262,6 +310,17 @@ final class ReleaseScriptsTests: XCTestCase {
                 .appendingPathComponent("Previous-Restager.app")
         }
         func remove(_ path: String) throws { try fm.removeItem(at: root.appendingPathComponent(path)) }
+        /// Relative paths of Restager bundles under Applications other than the installed one.
+        func restagerCopiesInApps() throws -> [String] {
+            let apps = root.appendingPathComponent("apps")
+            return try fm.contentsOfDirectory(atPath: apps.path).filter { $0.hasPrefix(".restager-install.") && $0 != ".restager-install.lock" }
+                .flatMap { dir in try fm.contentsOfDirectory(atPath: apps.appendingPathComponent(dir).path).map { "\(dir)/\($0)" } + [dir] }
+        }
+        func backupDirs() throws -> [String] {
+            guard exists("backups") else { return [] }
+            return try fm.contentsOfDirectory(atPath: root.appendingPathComponent("backups").path)
+                .filter { $0.hasPrefix("install.") }.map { "backups/\($0)" }
+        }
         func remove() { try? fm.removeItem(at: root) }
 
         private static let mock = #"""
@@ -301,7 +360,10 @@ final class ReleaseScriptsTests: XCTestCase {
             if [ "$ADHOC" != 1 ]; then printf '%s\n' 'Apple Development'; fi ;;
           codesign)
             app="${@: -1}"
-            if [ "$1" = --force ]; then
+            if [ "$1" = -dvvv ]; then
+              test -f "$app/.signed" || exit 1
+              printf 'CDHash=%s\n' "$(cksum < "$app/Contents/MacOS/Restager" | cut -d' ' -f1)" >&2
+            elif [ "$1" = --force ]; then
               [ "$FAIL_AT" != sign ] || exit 17
               case "$app" in */Candidate-Restager.app) [ "$FAIL_AT" != candidate_sign ] || exit 17;; esac
               printf signed > "$app/.signed"
@@ -360,7 +422,7 @@ final class ReleaseScriptsTests: XCTestCase {
             fi
             printf running > "$FIXTURE_STATE/running" ;;
           tccutil) [ "$FAIL_AT" != tcc ] || exit 17 ;;
-          xattr|sleep) : ;;
+          xattr|sleep|lsregister) : ;;
           *) exit 99 ;;
         esac
         """#
